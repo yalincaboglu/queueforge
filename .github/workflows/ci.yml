@@ -1,0 +1,30 @@
+name: Bootstrap checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Build and test all modules
+        run: sh ./mvnw -B -ntp verify
+      - name: Check infrastructure health
+        run: |
+          export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          export RABBITMQ_DEFAULT_PASS="$(openssl rand -hex 24)"
+          trap 'docker compose down' EXIT
+          docker compose config --quiet
+          docker compose up -d --wait --wait-timeout 150
+          docker compose ps
