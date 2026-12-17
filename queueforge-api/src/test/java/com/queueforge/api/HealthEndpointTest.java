@@ -9,7 +9,6 @@ import java.time.Duration;
 import java.util.Map;
 
 import org.junit.jupiter.api.Test;
-import org.springframework.boot.SpringApplication;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -19,7 +18,7 @@ class HealthEndpointTest {
 
     @Test
     void exposesOnlySummaryHealthAndHidesEnvironment() throws Exception {
-        try (var context = SpringApplication.run(QueueForgeApiApplication.class, "--server.port=0");
+        try (var db = new TestDatabase(); var context = db.startApi();
              var client = HttpClient.newHttpClient()) {
             int port = ((WebServerApplicationContext) context).getWebServer().getPort();
             URI base = URI.create("http://127.0.0.1:" + port + "/actuator/");

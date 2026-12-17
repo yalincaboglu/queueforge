@@ -1,0 +1,5 @@
+package com.queueforge.api.job;
+
+public enum JobType {
+    TEXT_STATS, DEMO_DELAY
+}

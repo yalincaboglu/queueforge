@@ -1,0 +1,59 @@
+package com.queueforge.api.job;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.util.Optional;
+import java.util.UUID;
+
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Repository;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
+@Repository
+public class JobRepository {
+    private static final String COLUMNS = """
+            id, type, status, payload, result, attempt_count, max_attempts, next_run_at,
+            error_code, error_message, created_at, updated_at, started_at, finished_at
+            """;
+
+    private final JdbcClient jdbc;
+    private final JsonMapper json;
+
+    public JobRepository(JdbcClient jdbc, JsonMapper json) {
+        this.jdbc = jdbc;
+        this.json = json;
+    }
+
+    public Job insert(JobType type, JsonNode payload, int maxAttempts) {
+        return jdbc.sql("""
+                INSERT INTO jobs (id, type, payload, max_attempts)
+                VALUES (?, ?, CAST(? AS jsonb), ?)
+                RETURNING
+                """ + COLUMNS)
+                .params(UUID.randomUUID(), type.name(), json.writeValueAsString(payload), maxAttempts)
+                .query(this::mapJob).single();
+    }
+
+    public Optional<Job> findById(UUID id) {
+        return jdbc.sql("SELECT " + COLUMNS + " FROM jobs WHERE id = ?")
+                .param(id).query(this::mapJob).optional();
+    }
+
+    private Job mapJob(ResultSet row, int index) throws SQLException {
+        String result = row.getString("result");
+        return new Job(row.getObject("id", UUID.class), JobType.valueOf(row.getString("type")),
+                JobStatus.valueOf(row.getString("status")), json.readTree(row.getString("payload")),
+                result == null ? null : json.readTree(result), row.getInt("attempt_count"),
+                row.getInt("max_attempts"), instant(row, "next_run_at"), row.getString("error_code"),
+                row.getString("error_message"), instant(row, "created_at"), instant(row, "updated_at"),
+                instant(row, "started_at"), instant(row, "finished_at"));
+    }
+
+    private static Instant instant(ResultSet row, String column) throws SQLException {
+        var value = row.getObject(column, OffsetDateTime.class);
+        return value == null ? null : value.toInstant();
+    }
+}

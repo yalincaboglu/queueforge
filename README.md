@@ -3,8 +3,7 @@
 QueueForge is a local prototype for distributed background processing. The goal is to let
 clients submit slow tasks and check their results without keeping an HTTP request open.
 
-**QF-001 scope** covers two runnable Spring Boot applications, local infrastructure and
-health checks. There is no job API, database schema, message consumer or authentication yet.
+**QF-002** adds PostgreSQL storage for jobs, attempts and outbox events. The API owns all Flyway migrations.
 Keep this demo on localhost.
 
 ## Architecture
@@ -13,6 +12,7 @@ Keep this demo on localhost.
 flowchart LR
   API[queueforge-api · 8080] -->|depends on| Common[queueforge-common]
   Worker[queueforge-worker · 8081] -->|depends on| Common
+  API --> DB
   subgraph Docker Compose
     DB[(PostgreSQL · 5432)]
     Broker[RabbitMQ · 5672]
@@ -20,13 +20,16 @@ flowchart LR
 ```
 
 The API and worker run independently. The common JAR is reserved for shared contracts.
-PostgreSQL and RabbitMQ run separately and are not yet connected to either application.
+The worker has no database or messaging integration yet. The API uses Spring JDBC and validates migrations at startup.
 See [ADR 0001](docs/adr/0001-bootstrap.md) for the Java, Maven and Spring Boot decisions.
 
 ## Build and test
 
 Install JDK 21. The first build requires internet access. The wrapper downloads Maven 3.9.14.
-Docker is optional for the Java tests.
+API tests use Testcontainers with PostgreSQL 17.12. Start Docker first. Alternatively, set
+`QF_TEST_URL` (a PostgreSQL JDBC URL), `QF_TEST_USER` and `QF_TEST_PASSWORD` for a disposable
+test database with schema creation rights. Each test database fixture uses a unique schema.
+External test schemas are retained for inspection. Never point tests at production.
 
 ```powershell
 ./mvnw.cmd verify
@@ -38,7 +41,12 @@ response and check that environment and metrics endpoints return HTTP 404.
 
 ## Run locally
 
-Run each command in a separate terminal from the repository root after building.
+Start [local infrastructure](#local-infrastructure) first. Set `POSTGRES_PASSWORD` in the
+API process environment to the same value used by Compose. Compose reads .env automatically,
+Java does not. In PowerShell 7, use `$env:POSTGRES_PASSWORD = Read-Host -MaskInput`.
+The default database is `jdbc:postgresql://127.0.0.1:5432/queueforge` with user `queueforge`.
+Override with `SPRING_DATASOURCE_URL` or `POSTGRES_USER` as needed. On first launch the API
+creates tables in this database. Start each JAR in its own terminal from the repository root.
 
 ```sh
 java -jar queueforge-api/target/queueforge-api-0.1.0-SNAPSHOT.jar
@@ -75,6 +83,6 @@ Changing the environment does not rotate credentials in initialized volumes.
 ## CI and roadmap
 
 GitHub Actions runs the Maven build and checks Compose health on pushes and pull requests.
-The next planned milestones are persistent storage, job submission and broker delivery.
+The next planned milestones are job submission and broker delivery.
 See [PROJECT_SPEC.md](PROJECT_SPEC.md) for the full roadmap. No performance or delivery
 guarantees have been established. A license has not yet been selected.
