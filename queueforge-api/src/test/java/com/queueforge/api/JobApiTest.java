@@ -1,0 +1,180 @@
+package com.queueforge.api;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.util.UUID;
+
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.web.server.context.WebServerApplicationContext;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.jdbc.core.JdbcTemplate;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class JobApiTest {
+    private static final String JOBS = "/api/v1/jobs";
+    private static final String TEXT = """
+            {"type":"TEXT_STATS","payload":{"text":"Hello QueueForge"}}
+            """;
+    private static final String DELAY = """
+            {"type":"DEMO_DELAY","payload":{"seconds":10},"maxAttempts":1}
+            """;
+    private final TestDatabase database = new TestDatabase();
+    private final HttpClient client = HttpClient.newHttpClient();
+    private ConfigurableApplicationContext api;
+    private JdbcTemplate sql;
+    private URI base;
+
+    @BeforeEach
+    void start() {
+        api = database.startApi();
+        sql = api.getBean(JdbcTemplate.class);
+        int port = ((WebServerApplicationContext) api).getWebServer().getPort();
+        base = URI.create("http://127.0.0.1:" + port);
+    }
+
+    @AfterEach
+    void stop() {
+        client.close();
+        if (api != null) {
+            api.close();
+        }
+        database.close();
+    }
+
+    @Test
+    void acceptsJobAndStoresOnlyIdentifiersInPendingEvent() throws Exception {
+        var response = post(TEXT);
+        var job = body(response, 202);
+        String id = job.path("id").asString();
+        assertEquals(JOBS + "/" + id, response.headers().firstValue("Location").orElseThrow());
+        assertEquals("QUEUED", job.path("status").asString());
+        assertEquals(0, job.path("attemptCount").asInt());
+        assertEquals(3, job.path("maxAttempts").asInt());
+        var details = get(JOBS + "/" + id);
+        assertEquals(id, details.path("id").asString());
+        assertEquals("TEXT_STATS", details.path("type").asString());
+        assertFalse(details.has("payload"));
+        assertTrue(get(JOBS + "/" + id + "/attempts").isEmpty());
+        assertEquals(1, sql.queryForObject("""
+                SELECT count(*) FROM outbox_events
+                WHERE job_id = ? AND status = 'PENDING' AND event_type = 'JOB_EXECUTE'
+                AND payload = jsonb_build_object('eventId', id, 'jobId', job_id, 'schemaVersion', 1)
+                """, Integer.class, UUID.fromString(id)));
+    }
+
+    @Test
+    void rollsBackJobWhenOutboxInsertFails() throws Exception {
+        sql.execute("ALTER TABLE outbox_events ADD CONSTRAINT simulate_failure CHECK (false)");
+        var failure = problem(post(TEXT), 500);
+        assertFalse(failure.toString().contains("simulate_failure"));
+        assertFalse(failure.toString().contains("Hello QueueForge"));
+        assertEmptyStorage();
+    }
+
+    @Test
+    void filtersSortsAndPagesWithoutReturningPayloads() throws Exception {
+        String first = body(post(TEXT), 202).path("id").asString();
+        var delay = body(post(DELAY), 202);
+        assertEquals(1, delay.path("maxAttempts").asInt());
+        String last = body(post(TEXT), 202).path("id").asString();
+        String query = JOBS + "?status=QUEUED&type=TEXT_STATS&size=1&sort=createdAt,asc";
+        var page = get(query);
+        assertEquals(first, page.at("/items/0/id").asString());
+        assertTrue(page.path("hasNext").asBoolean());
+        assertFalse(page.at("/items/0").has("payload"));
+        var next = get(query + "&page=1");
+        assertEquals(last, next.at("/items/0/id").asString());
+        assertFalse(next.path("hasNext").asBoolean());
+        assertEquals(last, get(JOBS).at("/items/0/id").asString());
+        assertEquals(0, get(JOBS + "?status=FAILED").path("items").size());
+    }
+
+    @Test
+    void returnsResultAndOrderedAttemptHistoryWithoutExecutionTokens() throws Exception {
+        var id = UUID.fromString(body(post(TEXT), 202).path("id").asString());
+        sql.update("""
+                UPDATE jobs SET status = 'SUCCEEDED', attempt_count = 2,
+                  result = '{"words":2}', finished_at = now() WHERE id = ?
+                """, id);
+        sql.update("""
+                INSERT INTO job_attempts (id, job_id, attempt_number, execution_token, worker_id, status)
+                VALUES (gen_random_uuid(), ?, 2, gen_random_uuid(), 'w2', 'SUCCEEDED'),
+                       (gen_random_uuid(), ?, 1, gen_random_uuid(), 'w1', 'FAILED')
+                """, id, id);
+        assertEquals(2, get(JOBS + "/" + id).at("/result/words").asInt());
+        var attempts = get(JOBS + "/" + id + "/attempts");
+        assertEquals(2, attempts.size());
+        assertEquals(1, attempts.at("/0/attemptNumber").asInt());
+        assertEquals("SUCCEEDED", attempts.at("/1/status").asString());
+        assertFalse(attempts.get(0).has("executionToken"));
+    }
+
+    @Test
+    void rejectsInvalidInputBeforeWriting() throws Exception {
+        for (String invalid : new String[]{"{", "{}", TEXT + TEXT, TEXT.replace("TEXT_STATS", "DEMO_FAIL"),
+                TEXT.replace("\"TEXT_STATS\"", "0"), TEXT.replace("Hello QueueForge", " "),
+                TEXT.replace("Hello QueueForge", "\\u0000"), TEXT.replace("Hello QueueForge", "ş".repeat(32769)),
+                DELAY.replace(":10", ":11"), DELAY.replace(":10", ":-1"), DELAY.replace(":10", ":1.5"),
+                DELAY.replace(":1}", ":0}"), DELAY.replace(":1}", ":11}"), DELAY.replace(":1}", ":1.5}"),
+                DELAY.replace(":1}", ":\"3\"}"), DELAY.replace(":10", ":1,\"seconds\":2"),
+                DELAY.replace(":10", ":1,\"other\":2")}) {
+            problem(post(invalid), 400);
+        }
+        problem(post(TEXT.replace("Hello QueueForge", "x".repeat(524288))), 413);
+        assertEmptyStorage();
+        body(post(TEXT.replace("Hello QueueForge", "ş".repeat(32768))), 202);
+        body(post(DELAY.replace(":10", ":0")), 202);
+    }
+
+    @Test
+    void reportsInvalidParametersAndMissingJobsAsProblems() throws Exception {
+        for (String suffix : new String[]{"/invalid", "?page=-1", "?size=101", "?size=0",
+                "?status=BAD", "?type=BAD", "?sort=payload,asc"}) {
+            problem(send(JOBS + suffix, null), 400);
+        }
+        String missing = JOBS + "/" + UUID.randomUUID();
+        problem(send(missing, null), 404);
+        problem(send(missing + "/attempts", null), 404);
+    }
+
+    private void assertEmptyStorage() {
+        assertEquals(0, sql.queryForObject("SELECT count(*) FROM jobs", Integer.class));
+        assertEquals(0, sql.queryForObject("SELECT count(*) FROM outbox_events", Integer.class));
+    }
+
+    private JsonNode get(String path) throws Exception {
+        return body(send(path, null), 200);
+    }
+
+    private HttpResponse<String> post(String json) throws Exception {
+        return send(JOBS, json);
+    }
+
+    private HttpResponse<String> send(String path, String payload) throws Exception {
+        var request = HttpRequest.newBuilder(base.resolve(path)).timeout(Duration.ofSeconds(10));
+        if (payload != null) {
+            request.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(payload));
+        }
+        return client.send(request.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private JsonNode problem(HttpResponse<String> response, int expected) {
+        var problem = body(response, expected);
+        assertEquals(expected, problem.path("status").asInt());
+        assertTrue(response.headers().firstValue("Content-Type").orElseThrow().startsWith("application/problem+json"));
+        return problem;
+    }
+
+    private JsonNode body(HttpResponse<String> response, int expected) {
+        assertEquals(expected, response.statusCode(), response::body);
+        return JsonMapper.shared().readTree(response.body());
+    }
+}

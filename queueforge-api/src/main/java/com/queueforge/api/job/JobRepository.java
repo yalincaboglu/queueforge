@@ -42,6 +42,11 @@ public class JobRepository {
                 .param(id).query(this::mapJob).optional();
     }
 
+    public boolean exists(UUID id) {
+        return jdbc.sql("SELECT EXISTS (SELECT 1 FROM jobs WHERE id = ?)")
+                .param(id).query(Boolean.class).single();
+    }
+
     private Job mapJob(ResultSet row, int index) throws SQLException {
         String result = row.getString("result");
         return new Job(row.getObject("id", UUID.class), JobType.valueOf(row.getString("type")),
