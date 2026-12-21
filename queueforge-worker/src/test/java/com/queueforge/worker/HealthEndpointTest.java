@@ -9,18 +9,16 @@ import java.time.Duration;
 import java.util.Map;
 
 import org.junit.jupiter.api.Test;
-import org.springframework.boot.SpringApplication;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import tools.jackson.databind.json.JsonMapper;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
-class HealthEndpointTest {
+class HealthEndpointTest extends WorkerFixture {
 
     @Test
     void exposesOnlySummaryHealthAndHidesEnvironment() throws Exception {
-        try (var context = SpringApplication.run(QueueForgeWorkerApplication.class, "--server.port=0");
-             var client = HttpClient.newHttpClient()) {
+        try (var client = HttpClient.newHttpClient()) {
             int port = ((WebServerApplicationContext) context).getWebServer().getPort();
             URI base = URI.create("http://127.0.0.1:" + port + "/actuator/");
 

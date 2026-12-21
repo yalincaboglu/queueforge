@@ -1,10 +1,40 @@
 spring:
   application:
     name: queueforge-worker
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://127.0.0.1:5432/queueforge}
+    username: ${POSTGRES_USER:queueforge}
+    password: ${POSTGRES_PASSWORD}
+    hikari:
+      connection-init-sql: SET TIME ZONE 'UTC'
+      connection-timeout: 5000
+  rabbitmq:
+    host: 127.0.0.1
+    username: queueforge
+    password: ${RABBITMQ_DEFAULT_PASS}
+    connection-timeout: 3s
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    template:
+      mandatory: true
+    listener:
+      simple:
+        acknowledge-mode: manual
+        concurrency: 2
+        prefetch: 1
+        retry:
+          enabled: false
 
 server:
   address: 127.0.0.1
   port: 8081
+
+queueforge:
+  worker:
+    id: ${WORKER_ID:worker-${random.uuid}}
+  rabbit:
+    queue: queueforge.jobs.execute
+    quarantine: queueforge.jobs.quarantine
 
 management:
   endpoints:

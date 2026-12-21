@@ -3,7 +3,7 @@
 QueueForge is a local prototype for distributed background processing. The goal is to let
 clients submit slow tasks and check their results without keeping an HTTP request open.
 
-**QF-004** adds confirmed RabbitMQ publication to the Jobs API and PostgreSQL outbox. The API owns all Flyway migrations.
+**QF-005** processes TEXT_STATS and DEMO_DELAY jobs end to end. The API owns all Flyway migrations.
 Keep this demo on localhost.
 
 ## Architecture
@@ -13,6 +13,8 @@ flowchart LR
   API[queueforge-api · 8080] -->|depends on| Common[queueforge-common]
   Worker[queueforge-worker · 8081] -->|depends on| Common
   API --> DB
+  Broker --> Worker
+  Worker --> DB
   API -->|Outbox relay| Broker
   subgraph Docker Compose
     DB[(PostgreSQL · 5432)]
@@ -20,14 +22,14 @@ flowchart LR
   end
 ```
 
-The API and worker run independently. The common JAR is reserved for shared contracts.
-The worker has no database or messaging integration yet. The API uses Spring JDBC and validates migrations at startup.
+The API and worker run independently. The common JAR contains the versioned job event.
+Both processes use Spring JDBC. Only the API runs Flyway migrations.
 See [ADR 0001](docs/adr/0001-bootstrap.md) for the Java, Maven and Spring Boot decisions.
 
 ## Build and test
 
 Install JDK 21. The first build requires internet access. The wrapper downloads Maven 3.9.14.
-API tests use Testcontainers with PostgreSQL 17.12 and RabbitMQ 4.4.2. Start Docker first. Alternatively, set
+API and worker tests use Testcontainers with PostgreSQL 17.12 and RabbitMQ 4.4.2. Start Docker first. Alternatively, set
 `QF_TEST_URL` (a PostgreSQL JDBC URL), `QF_TEST_USER` and `QF_TEST_PASSWORD` for a disposable
 test database with schema creation rights. Each test database fixture uses a unique schema.
 Broker tests optionally use local RabbitMQ on 127.0.0.1:5672 with username `queueforge`
@@ -45,11 +47,11 @@ response and check that environment and metrics endpoints return HTTP 404.
 ## Run locally
 
 Start [local infrastructure](#local-infrastructure) first. Set `POSTGRES_PASSWORD` and `RABBITMQ_DEFAULT_PASS` in the
-API process environment to the same values used by Compose. Compose reads .env automatically,
+API and worker process environments to the same values used by Compose. Compose reads .env automatically,
 Java does not. In PowerShell 7, use `$env:POSTGRES_PASSWORD = Read-Host -MaskInput` and `$env:RABBITMQ_DEFAULT_PASS = Read-Host -MaskInput`.
 The default database is `jdbc:postgresql://127.0.0.1:5432/queueforge` with user `queueforge`.
 Override with `SPRING_DATASOURCE_URL` or `POSTGRES_USER` as needed. On first launch the API
-creates tables in this database. Start each JAR in its own terminal from the repository root.
+creates tables in this database. Start the API, wait for its health endpoint to return UP, then start the worker in a second terminal. Set the environment variables in both terminals.
 
 ```sh
 java -jar queueforge-api/target/queueforge-api-0.1.0-SNAPSHOT.jar
@@ -87,7 +89,7 @@ Changing the environment does not rotate credentials in initialized volumes.
 
 The API accepts jobs at `http://127.0.0.1:8080/api/v1/jobs`. It commits a job and a pending
 execution event in one PostgreSQL transaction. A 202 response confirms storage only.
-Jobs remain QUEUED after publication until worker execution is implemented.
+Jobs remain QUEUED until a worker claims them.
 Idempotency is planned for QF-008. Each successful submission creates a distinct job,
 including repeated requests. Do not retry blindly.
 
@@ -114,7 +116,7 @@ Invoke-RestMethod "${jobs}?status=QUEUED&type=TEXT_STATS&page=0&size=20&sort=cre
   Sort by `createdAt,desc` (default) or `createdAt,asc`. Job ID breaks timestamp ties.
 - Errors use application/problem+json. Invalid requests return 400, missing jobs return 404,
   and request bodies larger than 512 KiB return 413.
-- Authentication, execution, job retries and cancellation are not available yet.
+- Authentication, job retries and cancellation are not available yet.
 
 ## RabbitMQ outbox relay
 
@@ -136,11 +138,11 @@ the stable event ID. The publisher waits up to five seconds for a correlated con
 Only an ACK with no mandatory return marks the event PUBLISHED. Other outcomes defer it
 by 1, 2, 4, 8, 16, 32, then 60 seconds per attempt. Failure logs escalate to ERROR from
 attempt five. There is no external alert receiver yet. A crash after a confirmed publish
-can cause duplicate delivery. The future worker must handle duplicate messages safely.
+can cause duplicate delivery. The worker uses a conditional claim and execution token to protect the stored result.
 
 API health checks PostgreSQL and intentionally excludes RabbitMQ so local job acceptance
 can continue during a broker outage. To inspect delivery, submit a job and check the
-execute queue in RabbitMQ Management. Use this query to check its publication state:
+execute queue in RabbitMQ Management with the worker stopped. Use this query to check its publication state:
 
 ```sql
 SELECT job_id, status, publish_attempts, available_at, published_at, last_error
@@ -149,11 +151,45 @@ FROM outbox_events ORDER BY created_at DESC LIMIT 20;
 
 Set `QUEUEFORGE_RELAY_ENABLED=false` to pause polling on the next API start.
 An outbox retry only repeats message publication. It never counts as a job attempt.
-No worker is consuming messages yet. The terminal route is ready for later failure handling.
+A running worker consumes execution messages. The terminal queue retains failure notifications.
+
+## Worker execution
+
+Start the API first. The worker checks the Flyway version and required tables before
+consuming messages. Use the same database, RabbitMQ instance and execution queue for
+both processes. A worker can immediately consume previously queued jobs in that environment.
+Use a separate database and queue for isolated experiments.
+
+The shared JobEvent contract carries eventId, jobId and schemaVersion (1). For each valid
+execution event the worker checks the outbox association and atomically changes an eligible
+QUEUED row to RUNNING. The claim increments attempt_count and inserts a running attempt in
+one transaction. The handler executes outside that transaction. A second transaction checks
+the unexpired execution token, writes the result and completes the attempt before manual ACK.
+Duplicate deliveries cannot claim a running or terminal job.
+
+| Job type | Input | Result |
+| --- | --- | --- |
+| TEXT_STATS | {"text":"Hello QueueForge"} | {"length":16,"words":2,"lines":1} |
+| DEMO_DELAY | {"seconds":2} | {"seconds":2} after a two-second wait |
+
+Length counts Unicode code points. Words are runs of non-whitespace characters. Lines follow
+Java String.lines() semantics (a trailing line separator does not add an extra empty line).
+Poll GET /api/v1/jobs/{id} for SUCCEEDED and its result. Short jobs may finish between polls.
+Use GET /api/v1/jobs/{id}/attempts to check the worker ID and attempt status.
+
+Two listeners each prefetch one message by default. Each waits for its interruptible handler
+for up to 15 seconds. The database lease lasts 30 seconds. Set WORKER_ID to override the
+generated ID. Give additional local processes distinct SERVER_PORT values.
+Invalid envelopes and unknown event IDs produce a confirmed diagnostic notice on
+`queueforge.jobs.quarantine` without storing the untrusted message body.
+Transient completion write conflicts get two short retries without executing the handler again.
+Handler failures currently end the job and create a JOB_FAILED outbox event. Automatic
+job retry and expired lease recovery are pending. A process crash or prolonged database
+failure after claim can leave a job RUNNING until recovery is implemented.
 
 ## CI and roadmap
 
 GitHub Actions runs the Maven build and checks Compose health on pushes and pull requests.
-The next planned milestones are worker execution and job retries.
+The next planned milestones are job retries and lease recovery.
 See [PROJECT_SPEC.md](PROJECT_SPEC.md) for the full roadmap. No performance or delivery
 guarantees have been established. A license has not yet been selected.
