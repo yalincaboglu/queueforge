@@ -120,6 +120,72 @@ class WorkerExecutionTest extends WorkerFixture {
         assertEquals(1, sql.queryForObject("SELECT attempt_count FROM jobs WHERE id = ?", Integer.class, event.jobId()));
     }
 
+    @Test
+    void transientFailureWaitsWithoutEmittingTerminalEvent() throws Exception {
+        var event = insert("DEMO_FAIL", """
+                {"failures":1}
+                """);
+        send(event);
+        awaitStatus(event, "RETRY_SCHEDULED");
+        assertEquals("FAILED", attemptStatus(event));
+        assertTrue(sql.queryForObject("""
+                SELECT next_run_at = updated_at + interval '5 seconds' AND finished_at IS NULL
+                    AND execution_token IS NULL AND lease_until IS NULL AND attempt_count = 1
+                FROM jobs WHERE id = ?
+                """, Boolean.class, event.jobId()));
+        assertTrue(context.getBean(JobStore.class).claim(event).isEmpty());
+        assertEquals(0, terminalEvents(event));
+    }
+
+    @Test
+    void exhaustedTransientAndPermanentFailuresAreTerminal() throws Exception {
+        var exhausted = insert("DEMO_FAIL", """
+                {"failures":2}
+                """);
+        sql.update("UPDATE jobs SET max_attempts = 1 WHERE id = ?", exhausted.jobId());
+        var permanent = insert("DEMO_FAIL", """
+                {"permanent":true}
+                """);
+        for (var event : java.util.List.of(exhausted, permanent)) {
+            send(event);
+            awaitStatus(event, "FAILED");
+            assertEquals(1, terminalEvents(event));
+            assertTrue(sql.queryForObject("""
+                    SELECT attempt_count = 1 AND next_run_at IS NULL AND finished_at IS NOT NULL
+                    FROM jobs WHERE id = ?
+                    """, Boolean.class, event.jobId()));
+        }
+    }
+
+    @Test
+    void terminalEventFailureRollsBackBothJobAndAttempt() {
+        var event = insert("DEMO_FAIL", """
+                {"permanent":true}
+                """);
+        var store = context.getBean(JobStore.class);
+        var claim = store.claim(event).orElseThrow();
+        sql.execute("""
+                ALTER TABLE outbox_events ADD CONSTRAINT reject_terminal
+                CHECK (job_id <> '%s'::uuid OR event_type <> 'JOB_FAILED')
+                """.formatted(event.jobId()));
+        try {
+            assertThrows(org.springframework.dao.DataAccessException.class,
+                    () -> store.finish(claim, JobOutcome.failure("HANDLER_FAILED")));
+            assertEquals("RUNNING", status(event));
+            assertEquals("RUNNING", attemptStatus(event));
+            assertEquals(0, terminalEvents(event));
+        } finally {
+            sql.execute("ALTER TABLE outbox_events DROP CONSTRAINT reject_terminal");
+        }
+        assertTrue(store.finish(claim, JobOutcome.failure("HANDLER_FAILED")));
+        assertEquals(1, terminalEvents(event));
+    }
+
+    private int terminalEvents(JobEvent event) {
+        return sql.queryForObject("SELECT count(*) FROM outbox_events WHERE job_id = ? AND event_type = 'JOB_FAILED'",
+                Integer.class, event.jobId());
+    }
+
     private JobEvent insert(String type, String payload) {
         var event = JobEvent.create(UUID.randomUUID());
         sql.update("INSERT INTO jobs(id, type, payload) VALUES (?, ?, CAST(? AS jsonb))",

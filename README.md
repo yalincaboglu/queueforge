@@ -3,7 +3,7 @@
 QueueForge is a local prototype for distributed background processing. The goal is to let
 clients submit slow tasks and check their results without keeping an HTTP request open.
 
-**QF-005** processes TEXT_STATS and DEMO_DELAY jobs end to end. The API owns all Flyway migrations.
+**QF-006** adds database-backed retries, terminal failure handling and manual resubmission. The API owns all Flyway migrations.
 Keep this demo on localhost.
 
 ## Architecture
@@ -108,6 +108,7 @@ Invoke-RestMethod "${jobs}?status=QUEUED&type=TEXT_STATS&page=0&size=20&sort=cre
 | GET | /api/v1/jobs/{id} | Status, result, timestamps, attempt counters and error information |
 | GET | /api/v1/jobs | Page with items, page, size and hasNext |
 | GET | /api/v1/jobs/{id}/attempts | Array ordered by attempt number, initially empty |
+| POST | /api/v1/jobs/{id}/retry | Create a child of a FAILED job, returning 202 and Location |
 
 - TEXT_STATS accepts only a nonblank `text` field of up to 65,536 UTF-8 bytes.
   DEMO_DELAY accepts only integer `seconds` from 0 to 10.
@@ -116,11 +117,11 @@ Invoke-RestMethod "${jobs}?status=QUEUED&type=TEXT_STATS&page=0&size=20&sort=cre
   Sort by `createdAt,desc` (default) or `createdAt,asc`. Job ID breaks timestamp ties.
 - Errors use application/problem+json. Invalid requests return 400, missing jobs return 404,
   and request bodies larger than 512 KiB return 413.
-- Authentication, job retries and cancellation are not available yet.
+- Authentication and cancellation are not available yet.
 
 ## RabbitMQ outbox relay
 
-The API is the only publisher. On its first AMQP connection Spring declares two durable
+The API publishes outbox events. On its first AMQP connection Spring declares two durable
 direct exchanges, durable queues and their bindings. Configure names under `queueforge.rabbit`.
 
 | Event | Exchange | Routing key | Queue |
@@ -183,13 +184,52 @@ generated ID. Give additional local processes distinct SERVER_PORT values.
 Invalid envelopes and unknown event IDs produce a confirmed diagnostic notice on
 `queueforge.jobs.quarantine` without storing the untrusted message body.
 Transient completion write conflicts get two short retries without executing the handler again.
-Handler failures currently end the job and create a JOB_FAILED outbox event. Automatic
-job retry and expired lease recovery are pending. A process crash or prolonged database
-failure after claim can leave a job RUNNING until recovery is implemented.
+
+## Retries and terminal failures
+
+A transient handler failure or timeout closes the attempt as FAILED. If the job still has
+attempts available, the worker sets RETRY_SCHEDULED and nextRunAt in the same transaction.
+The worker multiplies the delay by three after each failure. The defaults are 5, 15, 45,
+then 60 seconds. Configure `queueforge.retry.initial-seconds` and `queueforge.retry.max-seconds`
+on the worker (1 through 3600, initial no greater than maximum). The default budget of
+three attempts allows two retries.
+
+The API polls every second (`queueforge.retry.poll-delay`). Each scheduler locks up to 50
+due jobs with FOR UPDATE SKIP LOCKED, marks them QUEUED and inserts new JOB_EXECUTE events
+in one transaction. Multiple API instances can share this work. Broker redelivery and
+outbox publication do not advance the retry schedule.
+
+Invalid input, unsupported jobs, unclassified handler errors and exhausted attempts end in
+FAILED with a JOB_FAILED event in the same transaction. The relay publishes that notification
+to `queueforge.jobs.dead`. Query `GET /api/v1/jobs?status=FAILED` without consuming the queue.
+A manual retry copies the payload, type and attempt budget into a new job. Its details expose
+parentJobId. Each accepted request creates a separate child. A missing parent returns 404
+and any state other than FAILED returns 409.
+
+### Local failure demo
+
+Activate the dev or test profile on **both** processes before startup, for example with
+`$env:SPRING_PROFILES_ACTIVE = "dev"` in each PowerShell terminal. DEMO_FAIL accepts one
+field, either an integer `failures` from 1 to 10 or `permanent` set to true.
+
+```powershell
+$jobs = "http://127.0.0.1:8080/api/v1/jobs"
+$body = '{"type":"DEMO_FAIL","payload":{"failures":1},"maxAttempts":3}'
+$job = Invoke-RestMethod $jobs -Method Post -ContentType application/json -Body $body
+# Poll until SUCCEEDED, then inspect the failed first attempt and successful second attempt.
+Invoke-RestMethod "$jobs/$($job.id)/attempts"
+$body = '{"type":"DEMO_FAIL","payload":{"permanent":true}}'
+$failed = Invoke-RestMethod $jobs -Method Post -ContentType application/json -Body $body
+# Wait for FAILED before resubmitting. This deterministic child will also fail.
+Invoke-RestMethod "$jobs/$($failed.id)/retry" -Method Post
+```
+
+A process crash or prolonged database failure after claim can still leave a job RUNNING.
+Expired lease recovery is pending.
 
 ## CI and roadmap
 
 GitHub Actions runs the Maven build and checks Compose health on pushes and pull requests.
-The next planned milestones are job retries and lease recovery.
+The next planned milestones are lease recovery and submission idempotency.
 See [PROJECT_SPEC.md](PROJECT_SPEC.md) for the full roadmap. No performance or delivery
 guarantees have been established. A license has not yet been selected.

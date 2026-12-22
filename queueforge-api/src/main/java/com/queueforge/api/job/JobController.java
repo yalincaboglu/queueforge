@@ -28,7 +28,15 @@ public class JobController {
 
     @PostMapping(consumes = "application/json")
     public ResponseEntity<JobSummary> submit(@Valid @RequestBody CreateJobRequest request) {
-        var job = jobs.submit(request);
+        return accepted(jobs.submit(request));
+    }
+
+    @PostMapping("/{id}/retry")
+    public ResponseEntity<JobSummary> retry(@PathVariable UUID id) {
+        return accepted(jobs.retry(id));
+    }
+
+    private ResponseEntity<JobSummary> accepted(JobSummary job) {
         return ResponseEntity.accepted().location(URI.create("/api/v1/jobs/" + job.id())).body(job);
     }
 

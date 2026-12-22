@@ -17,7 +17,7 @@ public class TextStatsHandler implements JobHandler {
     }
 
     @Override
-    public Map<String, Integer> handle(JsonNode payload) {
+    public Map<String, Integer> handle(JsonNode payload, int attempt) {
         var value = payload.path("text");
         if (payload.size() != 1 || !value.isString()) {
             throw new IllegalArgumentException("Expected text");

@@ -16,7 +16,7 @@ import tools.jackson.databind.json.JsonMapper;
 public class JobRepository {
     private static final String COLUMNS = """
             id, type, status, payload, result, attempt_count, max_attempts, next_run_at,
-            error_code, error_message, created_at, updated_at, started_at, finished_at
+            error_code, error_message, created_at, updated_at, started_at, finished_at, parent_job_id
             """;
 
     private final JdbcClient jdbc;
@@ -37,6 +37,15 @@ public class JobRepository {
                 .query(this::mapJob).single();
     }
 
+    public Job insertRetry(UUID parentId) {
+        return jdbc.sql("""
+                INSERT INTO jobs (id, type, payload, max_attempts, parent_job_id)
+                SELECT gen_random_uuid(), type, payload, max_attempts, id
+                FROM jobs WHERE id = ? AND status = 'FAILED'
+                RETURNING
+                """ + COLUMNS).param(parentId).query(this::mapJob).single();
+    }
+
     public Optional<Job> findById(UUID id) {
         return jdbc.sql("SELECT " + COLUMNS + " FROM jobs WHERE id = ?")
                 .param(id).query(this::mapJob).optional();
@@ -54,7 +63,7 @@ public class JobRepository {
                 result == null ? null : json.readTree(result), row.getInt("attempt_count"),
                 row.getInt("max_attempts"), instant(row, "next_run_at"), row.getString("error_code"),
                 row.getString("error_message"), instant(row, "created_at"), instant(row, "updated_at"),
-                instant(row, "started_at"), instant(row, "finished_at"));
+                instant(row, "started_at"), instant(row, "finished_at"), row.getObject("parent_job_id", UUID.class));
     }
 
     private static Instant instant(ResultSet row, String column) throws SQLException {

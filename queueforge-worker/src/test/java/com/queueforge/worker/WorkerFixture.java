@@ -48,7 +48,7 @@ abstract class WorkerFixture {
             rabbitUser = broker.getAdminUsername();
             rabbitPassword = broker.getAdminPassword();
         }
-        context = SpringApplication.run(QueueForgeWorkerApplication.class, "--server.port=0",
+        context = SpringApplication.run(QueueForgeWorkerApplication.class, "--server.port=0", "--spring.profiles.active=test",
                 "--spring.datasource.url=" + url, "--spring.datasource.username=" + user,
                 "--spring.datasource.password=" + password, "--spring.rabbitmq.host=" + host,
                 "--spring.rabbitmq.port=" + port, "--spring.rabbitmq.username=" + rabbitUser,

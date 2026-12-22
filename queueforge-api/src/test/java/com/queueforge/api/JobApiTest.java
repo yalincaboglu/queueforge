@@ -7,6 +7,7 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.UUID;
 
+import com.queueforge.api.job.RetryScheduler;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -34,7 +35,7 @@ class JobApiTest {
 
     @BeforeEach
     void start() {
-        api = database.startApi();
+        api = database.startApi(false, "--spring.rabbitmq.password=unused", "--queueforge.retry.poll-delay=1h");
         sql = api.getBean(JdbcTemplate.class);
         int port = ((WebServerApplicationContext) api).getWebServer().getPort();
         base = URI.create("http://127.0.0.1:" + port);
@@ -143,6 +144,77 @@ class JobApiTest {
         String missing = JOBS + "/" + UUID.randomUUID();
         problem(send(missing, null), 404);
         problem(send(missing + "/attempts", null), 404);
+    }
+
+    @Test
+    void manualRetryKeepsParentAndRejectsInvalidTransitions() throws Exception {
+        UUID id = UUID.fromString(body(post(DELAY), 202).path("id").asString());
+        String path = JOBS + "/" + id + "/retry";
+        problem(send(JOBS + "/" + UUID.randomUUID() + "/retry", ""), 404);
+        problem(send(path, ""), 409);
+        sql.update("UPDATE jobs SET status = 'FAILED', attempt_count = 1, finished_at = now() WHERE id = ?", id);
+        sql.update("""
+                INSERT INTO job_attempts(id, job_id, attempt_number, execution_token, worker_id, status)
+                VALUES(gen_random_uuid(), ?, 1, gen_random_uuid(), 'w1', 'FAILED')
+                """, id);
+        var response = send(path, "");
+        var child = body(response, 202);
+        String location = response.headers().firstValue("Location").orElseThrow();
+        assertEquals(JOBS + "/" + child.path("id").asString(), location);
+        assertEquals(id.toString(), get(location).path("parentJobId").asString());
+        assertEquals("QUEUED", child.path("status").asString());
+        assertEquals(0, child.path("attemptCount").asInt());
+        assertEquals(1, child.path("maxAttempts").asInt());
+        assertEquals("FAILED", get(JOBS + "/" + id).path("status").asString());
+        assertEquals(1, get(JOBS + "/" + id + "/attempts").size());
+        assertEquals(1, sql.queryForObject("""
+                SELECT count(*) FROM jobs c JOIN jobs p ON p.id = c.parent_job_id
+                JOIN outbox_events e ON e.job_id = c.id
+                WHERE p.id = ? AND p.type = c.type AND c.payload = p.payload AND e.event_type = 'JOB_EXECUTE'
+                """, Integer.class, id));
+        sql.execute("ALTER TABLE outbox_events ADD CONSTRAINT reject_new CHECK (false) NOT VALID");
+        problem(send(path, ""), 500);
+        assertEquals(2, sql.queryForObject("SELECT count(*) FROM jobs", Integer.class));
+    }
+
+    @Test
+    void concurrentSchedulersPublishOnceAndRollBackOnOutboxFailure() throws Exception {
+        UUID id = UUID.fromString(body(post(TEXT), 202).path("id").asString());
+        sql.update("""
+                UPDATE jobs SET status = 'RETRY_SCHEDULED', attempt_count = 1,
+                    next_run_at = now() + interval '1 hour' WHERE id = ?
+                """, id);
+        var scheduler = api.getBean(RetryScheduler.class);
+        scheduler.enqueueDue();
+        assertEquals("RETRY_SCHEDULED", get(JOBS + "/" + id).path("status").asString());
+        sql.update("UPDATE jobs SET next_run_at = now() WHERE id = ?", id);
+        sql.execute("ALTER TABLE outbox_events ADD CONSTRAINT reject_new CHECK (false) NOT VALID");
+        assertThrows(org.springframework.dao.DataAccessException.class, scheduler::enqueueDue);
+        assertEquals("RETRY_SCHEDULED", get(JOBS + "/" + id).path("status").asString());
+        sql.execute("ALTER TABLE outbox_events DROP CONSTRAINT reject_new");
+        try (var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = pool.submit(scheduler::enqueueDue);
+            var second = pool.submit(scheduler::enqueueDue);
+            first.get();
+            second.get();
+        }
+        assertEquals("QUEUED", get(JOBS + "/" + id).path("status").asString());
+        assertEquals(2, sql.queryForObject("SELECT count(*) FROM outbox_events WHERE job_id = ?", Integer.class, id));
+    }
+
+    @Test
+    void demoRequiresExplicitProfileAndBoundedParameters() throws Exception {
+        String demo = """
+                {"type":"DEMO_FAIL","payload":{"failures":1}}
+                """;
+        problem(post(demo), 400);
+        api.close();
+        api = database.startApi(false, "--spring.rabbitmq.password=unused", "--spring.profiles.active=test");
+        base = URI.create("http://127.0.0.1:" + ((WebServerApplicationContext) api).getWebServer().getPort());
+        problem(post(demo.replace(":1", ":11")), 400);
+        problem(post(demo.replace(":1", ":0")), 400);
+        body(post(demo), 202);
+        body(post(demo.replace("failures", "permanent").replace(":1", ":true")), 202);
     }
 
     private void assertEmptyStorage() {

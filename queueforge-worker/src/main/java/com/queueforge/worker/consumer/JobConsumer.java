@@ -99,7 +99,7 @@ public class JobConsumer {
         var outcome = executor.execute(job);
         boolean committed = persist(job, outcome);
         log.info("eventId={} jobId={} attempt={} status={}", event.eventId(), job.id(), job.attempt(),
-                committed ? outcome.status() : "STALE");
+                committed ? outcome.jobStatus(job) : "STALE");
     }
 
     private boolean persist(ClaimedJob job, JobOutcome outcome) throws InterruptedException {

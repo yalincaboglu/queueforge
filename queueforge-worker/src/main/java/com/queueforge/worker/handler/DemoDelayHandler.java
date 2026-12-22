@@ -14,7 +14,7 @@ public class DemoDelayHandler implements JobHandler {
     }
 
     @Override
-    public Map<String, Integer> handle(JsonNode payload) throws InterruptedException {
+    public Map<String, Integer> handle(JsonNode payload, int attempt) throws InterruptedException {
         var seconds = payload.path("seconds");
         if (payload.size() != 1 || !seconds.isIntegralNumber() || !seconds.canConvertToInt()
                 || seconds.intValue() < 0 || seconds.intValue() > 10) {

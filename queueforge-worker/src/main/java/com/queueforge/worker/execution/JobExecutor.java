@@ -10,6 +10,7 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import com.queueforge.worker.handler.JobHandler;
+import com.queueforge.worker.handler.TransientJobException;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -31,7 +32,7 @@ public class JobExecutor {
             return JobOutcome.failure("UNSUPPORTED_TYPE");
         }
         // Each bounded listener waits for its own task. No JDBC transaction spans handler execution.
-        var task = executor.submit(() -> handler.handle(json.readTree(job.payload())));
+        var task = executor.submit(() -> handler.handle(json.readTree(job.payload()), job.attempt()));
         try {
             return JobOutcome.success(task.get(15, TimeUnit.SECONDS));
         } catch (TimeoutException ex) {
@@ -41,6 +42,9 @@ public class JobExecutor {
             task.cancel(true);
             throw ex;
         } catch (ExecutionException ex) {
+            if (ex.getCause() instanceof TransientJobException) {
+                return JobOutcome.failure("TRANSIENT_FAILURE");
+            }
             return JobOutcome.failure(ex.getCause() instanceof IllegalArgumentException
                     ? "INVALID_PAYLOAD" : "HANDLER_FAILED");
         }

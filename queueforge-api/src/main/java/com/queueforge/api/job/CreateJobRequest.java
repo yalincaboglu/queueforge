@@ -22,7 +22,16 @@ public record CreateJobRequest(@NotNull JobType type, @NotNull JsonNode payload,
             return false;
         }
         return (type == JobType.TEXT_STATS && validText(payload.path("text")))
+                || (type == JobType.DEMO_FAIL && validFailure(payload))
                 || (type == JobType.DEMO_DELAY && validDelay(payload.path("seconds")));
+    }
+
+    private static boolean validFailure(JsonNode payload) {
+        var count = payload.path("failures");
+        var permanent = payload.path("permanent");
+        return (permanent.isBoolean() && permanent.asBoolean())
+                || (count.isIntegralNumber() && count.canConvertToInt()
+                    && count.intValue() >= 1 && count.intValue() <= 10);
     }
 
     private static boolean validText(JsonNode value) {

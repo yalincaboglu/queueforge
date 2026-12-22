@@ -7,5 +7,5 @@ import tools.jackson.databind.JsonNode;
 public interface JobHandler {
     String type();
 
-    Map<String, Integer> handle(JsonNode payload) throws InterruptedException;
+    Map<String, Integer> handle(JsonNode payload, int attempt) throws InterruptedException;
 }
