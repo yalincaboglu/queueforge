@@ -3,7 +3,7 @@
 QueueForge is a local prototype for distributed background processing. The goal is to let
 clients submit slow tasks and check their results without keeping an HTTP request open.
 
-**QF-006** adds database-backed retries, terminal failure handling and manual resubmission. The API owns all Flyway migrations.
+**QF-007** adds worker lease recovery and bounded execution to the database-backed retry workflow. The API owns all Flyway migrations.
 Keep this demo on localhost.
 
 ## Architecture
@@ -187,7 +187,7 @@ Transient completion write conflicts get two short retries without executing the
 
 ## Retries and terminal failures
 
-A transient handler failure or timeout closes the attempt as FAILED. If the job still has
+A transient handler failure closes the attempt as FAILED. Timeouts close it as TIMED_OUT. If the job still has
 attempts available, the worker sets RETRY_SCHEDULED and nextRunAt in the same transaction.
 The worker multiplies the delay by three after each failure. The defaults are 5, 15, 45,
 then 60 seconds. Configure `queueforge.retry.initial-seconds` and `queueforge.retry.max-seconds`
@@ -224,12 +224,61 @@ $failed = Invoke-RestMethod $jobs -Method Post -ContentType application/json -Bo
 Invoke-RestMethod "$jobs/$($failed.id)/retry" -Method Post
 ```
 
-A process crash or prolonged database failure after claim can still leave a job RUNNING.
-Expired lease recovery is pending.
+## Worker recovery and scaling
+
+Each worker polls PostgreSQL for expired RUNNING jobs every second, processing up to
+25 per poll. Each recovery transaction locks one row with FOR UPDATE SKIP LOCKED.
+The worker closes the matching attempt as TIMED_OUT with LEASE_EXPIRED and clears
+the execution token. Remaining attempts go through RETRY_SCHEDULED and the existing
+API retry scheduler. Exhausted jobs become FAILED with a JOB_FAILED outbox event in
+the same transaction. Recovery resumes when a worker starts if all workers were down.
+
+A handler timeout requests interruption and records HANDLER_TIMEOUT. A normal completion
+requires the current token and an unexpired lease according to the database clock.
+A late completion cannot overwrite a newer attempt. The lease does not renew. A long
+pause can cause a handler to run again, so external effects still need idempotency.
+
+| Worker setting | Default | Constraint |
+| --- | --- | --- |
+| queueforge.worker.timeout-seconds | 15 | Positive, shorter than the lease |
+| queueforge.worker.lease-seconds | 30 | At most 3600 seconds |
+| queueforge.worker.recovery-delay | 1s | Positive Spring fixed delay |
+| spring.rabbitmq.listener.simple.concurrency | 2 | 1 to 32 |
+| spring.rabbitmq.listener.simple.max-concurrency | Same as concurrency | From concurrency to 32 |
+| spring.rabbitmq.listener.simple.prefetch | 1 | 1 to 32 per listener |
+
+Keep the lease long enough for the handler and database writes. The handler pool and
+its bounded waiting queue each have capacity equal to the maximum listener count.
+A saturated executor reports a transient failure instead of spawning additional threads.
+
+### Local recovery check
+
+Use an isolated test database and RabbitMQ topology. Start the API first, then launch
+one worker in a separate terminal with the same database and broker settings.
+
+```powershell
+java -jar queueforge-worker/target/queueforge-worker-0.1.0-SNAPSHOT.jar --server.port=8081 --queueforge.worker.id=worker-a
+```
+
+Submit the following job in another terminal. When it reaches RUNNING, terminate only
+the test worker process before its delay ends. Restart the worker and check the attempt
+history after the lease, backoff and second execution have elapsed.
+
+```powershell
+$jobs = 'http://127.0.0.1:8080/api/v1/jobs'
+$job = Invoke-RestMethod $jobs -Method Post -ContentType application/json -Body '{"type":"DEMO_DELAY","payload":{"seconds":10},"maxAttempts":2}'
+Invoke-RestMethod "$jobs/$($job.id)"
+Invoke-RestMethod "$jobs/$($job.id)/attempts"
+```
+
+Expect TIMED_OUT followed by SUCCEEDED. With maxAttempts set to 1, expect a single
+TIMED_OUT attempt and a FAILED job. For a distribution check, run a second copy with
+`--server.port=8082 --queueforge.worker.id=worker-b` and submit a burst of delay jobs.
+Inspect workerId in the attempt histories. Exact load distribution is not guaranteed.
 
 ## CI and roadmap
 
 GitHub Actions runs the Maven build and checks Compose health on pushes and pull requests.
-The next planned milestones are lease recovery and submission idempotency.
+The next planned milestone is submission idempotency.
 See [PROJECT_SPEC.md](PROJECT_SPEC.md) for the full roadmap. No performance or delivery
 guarantees have been established. A license has not yet been selected.

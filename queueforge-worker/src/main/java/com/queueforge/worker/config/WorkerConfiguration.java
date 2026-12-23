@@ -1,7 +1,9 @@
 package com.queueforge.worker.config;
 
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 import org.springframework.amqp.core.Declarables;
 import org.springframework.amqp.core.Queue;
@@ -9,8 +11,10 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.EnableScheduling;
 
 @Configuration(proxyBeanMethods = false)
+@EnableScheduling
 class WorkerConfiguration {
     @Bean
     Declarables workerQueues(JdbcTemplate sql, @Value("${queueforge.rabbit.queue}") String queue,
@@ -31,7 +35,10 @@ class WorkerConfiguration {
     }
 
     @Bean(destroyMethod = "shutdownNow")
-    ExecutorService handlerExecutor() {
-        return Executors.newVirtualThreadPerTaskExecutor();
+    ExecutorService handlerExecutor(WorkerLimits limits) {
+        // A handler that ignores interruption cannot cause unlimited replacement threads.
+        int size = limits.maxConcurrency();
+        return new ThreadPoolExecutor(size, size, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(size),
+                Thread.ofPlatform().name("job-handler-", 0).factory());
     }
 }

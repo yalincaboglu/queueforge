@@ -4,6 +4,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 
+import com.queueforge.worker.config.WorkerLimits;
 import com.queueforge.worker.execution.ClaimedJob;
 import com.queueforge.worker.execution.JobExecutor;
 import com.queueforge.worker.execution.JobOutcome;
@@ -32,7 +33,8 @@ class RetryPolicyTest {
     @Test
     void retriesOnlyKnownTransientFailuresWithinBudget() throws Exception {
         try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
-            var executor = new JobExecutor(List.of(new DemoFailHandler()), threads, JsonMapper.shared());
+            var executor = new JobExecutor(List.of(new DemoFailHandler()), threads, JsonMapper.shared(),
+                    new WorkerLimits(15, 30, 2, 2, 1));
             var first = new ClaimedJob(UUID.randomUUID(), "DEMO_FAIL", """
                     {"failures":1}
                     """, UUID.randomUUID(), 1, 2);

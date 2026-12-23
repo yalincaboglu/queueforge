@@ -12,14 +12,24 @@ public record JobOutcome(Map<String, Integer> result, String errorCode) {
     }
 
     public String jobStatus(ClaimedJob job) {
-        if (job.attempt() < job.maxAttempts()
-                && ("TRANSIENT_FAILURE".equals(errorCode) || "HANDLER_TIMEOUT".equals(errorCode))) {
-            return "RETRY_SCHEDULED";
-        }
-        return status();
+        return jobStatus(job.attempt(), job.maxAttempts());
     }
 
-    public String status() {
+    String jobStatus(int attempt, int maxAttempts) {
+        if (attempt < maxAttempts && ("TRANSIENT_FAILURE".equals(errorCode) || timedOut())) {
+            return "RETRY_SCHEDULED";
+        }
+        return errorCode == null ? "SUCCEEDED" : "FAILED";
+    }
+
+    private boolean timedOut() {
+        return "HANDLER_TIMEOUT".equals(errorCode) || "LEASE_EXPIRED".equals(errorCode);
+    }
+
+    public String attemptStatus() {
+        if (timedOut()) {
+            return "TIMED_OUT";
+        }
         return errorCode == null ? "SUCCEEDED" : "FAILED";
     }
 }

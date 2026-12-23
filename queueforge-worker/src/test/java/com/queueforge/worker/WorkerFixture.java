@@ -21,6 +21,10 @@ abstract class WorkerFixture {
     private PostgreSQLContainer postgres;
     private RabbitMQContainer broker;
 
+    String recoveryDelay() {
+        return "1s";
+    }
+
     @BeforeAll
     void startWorker() {
         String url = System.getenv("QF_TEST_URL");
@@ -49,6 +53,7 @@ abstract class WorkerFixture {
             rabbitPassword = broker.getAdminPassword();
         }
         context = SpringApplication.run(QueueForgeWorkerApplication.class, "--server.port=0", "--spring.profiles.active=test",
+                "--queueforge.worker.recovery-delay=" + recoveryDelay(),
                 "--spring.datasource.url=" + url, "--spring.datasource.username=" + user,
                 "--spring.datasource.password=" + password, "--spring.rabbitmq.host=" + host,
                 "--spring.rabbitmq.port=" + port, "--spring.rabbitmq.username=" + rabbitUser,
