@@ -4,6 +4,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 
 import com.queueforge.common.JobEvent;
+import com.queueforge.worker.consumer.JobConsumer;
+import com.queueforge.worker.execution.JobExecutor;
 import com.queueforge.worker.execution.JobOutcome;
 import com.queueforge.worker.execution.JobStore;
 import org.junit.jupiter.api.BeforeEach;
@@ -55,6 +57,47 @@ class WorkerExecutionTest extends WorkerFixture {
         assertEquals(1, sql.queryForObject("SELECT attempt_count FROM jobs WHERE id = ?", Integer.class, event.jobId()));
         assertEquals(1, sql.queryForObject("SELECT count(*) FROM job_attempts WHERE job_id = ?",
                 Integer.class, event.jobId()));
+    }
+
+    @Test
+    void redeliveryAfterCommitBeforeAckPreservesTheCompletedAttempt() throws Exception {
+        var event = insert("TEXT_STATS", """
+                {"text":"one two"}
+                """);
+        var store = context.getBean(JobStore.class);
+        var executor = context.getBean(JobExecutor.class);
+        var consumer = context.getBean(JobConsumer.class);
+        // Use an exclusive queue and real channels so the normal listeners cannot race this test.
+        try (var connection = rabbit.getConnectionFactory().createConnection();
+             var control = connection.getDelegate().createChannel()) {
+            String isolated = control.queueDeclare().getQueue();
+            try {
+                try (var original = connection.getDelegate().createChannel()) {
+                    original.basicPublish("", isolated, null, json.writeValueAsBytes(event));
+                    var delivery = original.basicGet(isolated, false);
+                    assertNotNull(delivery);
+                    var claim = store.claim(json.readValue(delivery.getBody(), JobEvent.class)).orElseThrow();
+                    assertTrue(store.finish(claim, executor.execute(claim)));
+                    // Simulate losing the channel after the durable commit and before basicAck.
+                }
+                try (var replacement = connection.getDelegate().createChannel()) {
+                    var replay = replacement.basicGet(isolated, false);
+                    assertNotNull(replay);
+                    assertTrue(replay.getEnvelope().isRedeliver());
+                    var message = new Message(replay.getBody());
+                    message.getMessageProperties().setDeliveryTag(replay.getEnvelope().getDeliveryTag());
+                    consumer.receive(message, replacement);
+                }
+                assertNull(control.basicGet(isolated, true));
+                assertEquals("SUCCEEDED", status(event));
+                assertEquals("SUCCEEDED", attemptStatus(event));
+                assertEquals("2", result(event, "words"));
+                assertEquals(1, sql.queryForObject("SELECT attempt_count FROM jobs WHERE id = ?",
+                        Integer.class, event.jobId()));
+            } finally {
+                control.queueDelete(isolated);
+            }
+        }
     }
 
     @Test

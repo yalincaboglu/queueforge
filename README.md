@@ -3,7 +3,7 @@
 QueueForge is a local prototype for distributed background processing. The goal is to let
 clients submit slow tasks and check their results without keeping an HTTP request open.
 
-**QF-007** adds worker lease recovery and bounded execution to the database-backed retry workflow. The API owns all Flyway migrations.
+**QF-008** adds idempotent job submission to the worker recovery and retry workflow. The API owns all Flyway migrations.
 Keep this demo on localhost.
 
 ## Architecture
@@ -90,8 +90,7 @@ Changing the environment does not rotate credentials in initialized volumes.
 The API accepts jobs at `http://127.0.0.1:8080/api/v1/jobs`. It commits a job and a pending
 execution event in one PostgreSQL transaction. A 202 response confirms storage only.
 Jobs remain QUEUED until a worker claims them.
-Idempotency is planned for QF-008. Each successful submission creates a distinct job,
-including repeated requests. Do not retry blindly.
+Without an Idempotency-Key, every accepted POST creates a distinct job.
 
 ```powershell
 $jobs = 'http://127.0.0.1:8080/api/v1/jobs'
@@ -118,6 +117,42 @@ Invoke-RestMethod "${jobs}?status=QUEUED&type=TEXT_STATS&page=0&size=20&sort=cre
 - Errors use application/problem+json. Invalid requests return 400, missing jobs return 404,
   and request bodies larger than 512 KiB return 413.
 - Authentication and cancellation are not available yet.
+
+## Idempotent submission
+
+Send one optional `Idempotency-Key` header on `POST /api/v1/jobs`. Use a fresh random key
+for each logical submission and reuse it after a timeout. Keys are case-sensitive and
+accept 1–128 visible ASCII characters except commas. Invalid or repeated headers return
+400. Keys share a single namespace in this local demo until authentication is added.
+They remain reserved while their job exists. Do not put credentials or personal data in a key.
+
+| Request | Outcome |
+| --- | --- |
+| New key | 202 with a new job and Location |
+| Same key and equivalent inputs | 202 with the same ID, Location and current job summary |
+| Same key and different valid inputs | 409 with a problem detail and no new job |
+
+The API hashes compact UTF-8 JSON with sorted object keys using SHA-256. Inputs are the
+validated type, payload and effective maxAttempts (default 3). JSON formatting and object
+field order do not matter. Whitespace inside text values does. A replay never schedules
+another execution. Manual retry via `POST /api/v1/jobs/{id}/retry` remains a separate operation.
+
+PostgreSQL arbitrates concurrent inserts using the existing unique key constraint.
+Only the winning insert creates an execution event in the same transaction. A competing
+request reads the committed job in a separate READ COMMITTED statement and checks the
+request hash. A rollback releases the key. This protects submission across API restarts.
+RabbitMQ can still redeliver events. The worker checks job state and execution tokens.
+
+```powershell
+$jobs = 'http://127.0.0.1:8080/api/v1/jobs'
+$headers = @{ 'Idempotency-Key' = [guid]::NewGuid().ToString() }
+$params = @{ Uri = $jobs; Method = 'Post'; ContentType = 'application/json'; Headers = $headers }
+$first = Invoke-RestMethod @params -Body '{"type":"TEXT_STATS","payload":{"text":"Hello"}}'
+$replay = Invoke-RestMethod @params -Body '{"payload":{"text":"Hello"},"maxAttempts":3,"type":"TEXT_STATS"}'
+$first.id -eq $replay.id  # True
+# This last call intentionally returns HTTP 409.
+Invoke-RestMethod @params -Body '{"type":"TEXT_STATS","payload":{"text":"Changed"}}'
+```
 
 ## RabbitMQ outbox relay
 
@@ -279,6 +314,6 @@ Inspect workerId in the attempt histories. Exact load distribution is not guaran
 ## CI and roadmap
 
 GitHub Actions runs the Maven build and checks Compose health on pushes and pull requests.
-The next planned milestone is submission idempotency.
+The next planned milestone is CSV summary jobs.
 See [PROJECT_SPEC.md](PROJECT_SPEC.md) for the full roadmap. No performance or delivery
 guarantees have been established. A license has not yet been selected.

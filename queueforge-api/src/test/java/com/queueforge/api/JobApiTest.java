@@ -6,6 +6,10 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 
 import com.queueforge.api.job.RetryScheduler;
 import org.junit.jupiter.api.AfterEach;
@@ -217,6 +221,113 @@ class JobApiTest {
         body(post(demo.replace("failures", "permanent").replace(":1", ":true")), 202);
     }
 
+    @Test
+    void replayAfterRestartReturnsCurrentJobWithoutAnotherEvent() throws Exception {
+        var first = send(JOBS, TEXT, "order-42");
+        var id = body(first, 202).path("id").asString();
+        sql.update("UPDATE jobs SET status = 'SUCCEEDED', attempt_count = 1 WHERE id = ?", UUID.fromString(id));
+        api.close();
+        api = database.startApi();
+        sql = api.getBean(JdbcTemplate.class);
+        base = URI.create("http://127.0.0.1:" + ((WebServerApplicationContext) api).getWebServer().getPort());
+        var replay = send(JOBS, """
+                { "maxAttempts":3, "payload":{"text":"Hello QueueForge"}, "type":"TEXT_STATS" }
+                """, "order-42");
+        assertEquals(first.headers().firstValue("Location"), replay.headers().firstValue("Location"));
+        var summary = body(replay, 202);
+        assertEquals(id, summary.path("id").asString());
+        assertEquals("SUCCEEDED", summary.path("status").asString());
+        assertEquals(1, summary.path("attemptCount").asInt());
+        assertFalse(replay.body().contains("order-42"));
+        assertFalse(summary.has("requestHash"));
+        assertSingleSubmission();
+    }
+
+    @Test
+    void rejectsDifferentInputsWithoutLeakingTheOriginalRequest() throws Exception {
+        body(send(JOBS, TEXT, "private-key"), 202);
+        for (String changed : new String[]{TEXT.replace("Hello", "hello"), DELAY,
+                """
+                {"type":"TEXT_STATS","payload":{"text":"Hello QueueForge"},"maxAttempts":4}
+                """}) {
+            var error = problem(send(JOBS, changed, "private-key"), 409);
+            assertFalse(error.toString().contains("private-key"));
+            assertFalse(error.toString().contains("Hello QueueForge"));
+        }
+        assertSingleSubmission();
+    }
+
+    @Test
+    void validatesKeysAndKeepsUnkeyedSubmissionsIndependent() throws Exception {
+        for (String key : new String[]{"", "two words", "a,b", "a".repeat(129)}) {
+            problem(send(JOBS, TEXT, key), 400);
+        }
+        problem(send(JOBS, TEXT, "one", "two"), 400);
+        assertEmptyStorage();
+        body(send(JOBS, TEXT, "A".repeat(128)), 202);
+        body(send(JOBS, TEXT, "a".repeat(128)), 202);
+        body(post(TEXT), 202);
+        body(post(TEXT), 202);
+        assertEquals(4, sql.queryForObject("SELECT count(*) FROM jobs", Integer.class));
+        assertEquals(4, sql.queryForObject("SELECT count(*) FROM outbox_events", Integer.class));
+    }
+
+    @Test
+    void failedTransactionDoesNotReserveKey() throws Exception {
+        sql.execute("ALTER TABLE outbox_events ADD CONSTRAINT reject_new CHECK (false)");
+        problem(send(JOBS, TEXT, "retry-me"), 500);
+        assertEmptyStorage();
+        sql.execute("ALTER TABLE outbox_events DROP CONSTRAINT reject_new");
+        body(send(JOBS, DELAY, "retry-me"), 202);
+        assertSingleSubmission();
+    }
+
+    @Test
+    void concurrentIdenticalRequestsShareOneJobAndOneEvent() throws Exception {
+        raceSubmissions(false);
+    }
+
+    @Test
+    void concurrentDifferentRequestsOnlyAcceptTheWinningBody() throws Exception {
+        raceSubmissions(true);
+    }
+
+    private void raceSubmissions(boolean mixed) throws Exception {
+        int clients = 12;
+        var barrier = new CyclicBarrier(clients);
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var calls = IntStream.range(0, clients).mapToObj(i -> pool.submit(() -> {
+                barrier.await(10, TimeUnit.SECONDS);
+                return send(JOBS, mixed && i % 2 == 1 ? DELAY : TEXT, "concurrent");
+            })).toList();
+            for (var call : calls) {
+                call.get(20, TimeUnit.SECONDS);
+            }
+            assertSingleSubmission();
+            String winner = sql.queryForObject("SELECT type FROM jobs", String.class);
+            String id = sql.queryForObject("SELECT id::text FROM jobs", String.class);
+            for (int i = 0; i < clients; i++) {
+                var response = calls.get(i).get();
+                String requested = mixed && i % 2 == 1 ? "DEMO_DELAY" : "TEXT_STATS";
+                if (requested.equals(winner)) {
+                    assertEquals(id, body(response, 202).path("id").asString());
+                    assertEquals(JOBS + "/" + id, response.headers().firstValue("Location").orElseThrow());
+                } else {
+                    problem(response, 409);
+                }
+            }
+        }
+    }
+
+    private void assertSingleSubmission() {
+        assertEquals(1, sql.queryForObject("SELECT count(*) FROM jobs", Integer.class));
+        assertEquals(1, sql.queryForObject("SELECT count(*) FROM outbox_events", Integer.class));
+        assertEquals(1, sql.queryForObject("""
+                SELECT count(*) FROM jobs j JOIN outbox_events e ON j.id = e.job_id
+                WHERE e.event_type = 'JOB_EXECUTE' AND j.request_hash ~ '^[0-9a-f]{64}$'
+                """, Integer.class));
+    }
+
     private void assertEmptyStorage() {
         assertEquals(0, sql.queryForObject("SELECT count(*) FROM jobs", Integer.class));
         assertEquals(0, sql.queryForObject("SELECT count(*) FROM outbox_events", Integer.class));
@@ -230,8 +341,11 @@ class JobApiTest {
         return send(JOBS, json);
     }
 
-    private HttpResponse<String> send(String path, String payload) throws Exception {
+    private HttpResponse<String> send(String path, String payload, String... keys) throws Exception {
         var request = HttpRequest.newBuilder(base.resolve(path)).timeout(Duration.ofSeconds(10));
+        for (String key : keys) {
+            request.header("Idempotency-Key", key);
+        }
         if (payload != null) {
             request.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(payload));
         }

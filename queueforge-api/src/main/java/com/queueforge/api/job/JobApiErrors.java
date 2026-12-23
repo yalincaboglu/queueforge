@@ -13,6 +13,18 @@ import org.springframework.web.method.annotation.MethodArgumentTypeMismatchExcep
 
 @RestControllerAdvice(assignableTypes = JobController.class)
 class JobApiErrors {
+    @ExceptionHandler(JobService.InvalidKeyException.class)
+    ProblemDetail invalidKey() {
+        return ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST,
+                "Supply one Idempotency-Key with 1 to 128 visible ASCII characters excluding commas.");
+    }
+
+    @ExceptionHandler(JobService.IdempotencyConflictException.class)
+    ProblemDetail keyConflict() {
+        return ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT,
+                "The idempotency key is already associated with a different request.");
+    }
+
     @ExceptionHandler(JobService.RetryConflictException.class)
     ProblemDetail invalidRetry() {
         return ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, "Only FAILED jobs can be retried.");

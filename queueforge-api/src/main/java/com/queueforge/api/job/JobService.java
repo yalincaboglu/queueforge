@@ -2,14 +2,17 @@ package com.queueforge.api.job;
 
 import java.util.List;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 import com.queueforge.api.outbox.OutboxRepository;
 import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class JobService {
+    private static final Pattern KEY = Pattern.compile("[!-~&&[^,]]{1,128}");
     private final JobRepository jobs;
     private final OutboxRepository outbox;
     private final JobQueries queries;
@@ -22,10 +25,25 @@ public class JobService {
         this.queries = queries;
     }
 
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public JobSummary submit(CreateJobRequest request) {
+        return submit(request, null);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public JobSummary submit(CreateJobRequest request, String key) {
         checkEnabled(request.type());
-        Job job = jobs.insert(request.type(), request.payload(), request.maxAttempts());
+        if (key != null && !KEY.matcher(key).matches()) {
+            throw new InvalidKeyException();
+        }
+        String hash = key == null ? null : JobRequestHash.compute(request);
+        var inserted = jobs.tryInsert(request, key, hash);
+        if (inserted.isEmpty()) {
+            // A separate READ COMMITTED statement sees the winner after ON CONFLICT waited.
+            return jobs.findMatchingSubmission(key, hash).map(JobSummary::from)
+                    .orElseThrow(IdempotencyConflictException::new);
+        }
+        Job job = inserted.orElseThrow();
         outbox.enqueueExecution(job.id());
         return JobSummary.from(job);
     }
@@ -46,6 +64,12 @@ public class JobService {
         if (type == JobType.DEMO_FAIL && !demoEnabled) {
             throw new DemoDisabledException();
         }
+    }
+
+    static class InvalidKeyException extends RuntimeException {
+    }
+
+    static class IdempotencyConflictException extends RuntimeException {
     }
 
     static class RetryConflictException extends RuntimeException {

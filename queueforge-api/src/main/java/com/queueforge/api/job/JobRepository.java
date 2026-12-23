@@ -28,13 +28,24 @@ public class JobRepository {
     }
 
     public Job insert(JobType type, JsonNode payload, int maxAttempts) {
+        return tryInsert(new CreateJobRequest(type, payload, maxAttempts), null, null).orElseThrow();
+    }
+
+    Optional<Job> tryInsert(CreateJobRequest request, String key, String hash) {
         return jdbc.sql("""
-                INSERT INTO jobs (id, type, payload, max_attempts)
-                VALUES (?, ?, CAST(? AS jsonb), ?)
+                INSERT INTO jobs (id, type, payload, max_attempts, idempotency_key, request_hash)
+                VALUES (?, ?, CAST(? AS jsonb), ?, ?, ?)
+                ON CONFLICT (idempotency_key) DO NOTHING
                 RETURNING
                 """ + COLUMNS)
-                .params(UUID.randomUUID(), type.name(), json.writeValueAsString(payload), maxAttempts)
-                .query(this::mapJob).single();
+                .params(UUID.randomUUID(), request.type().name(), json.writeValueAsString(request.payload()),
+                        request.maxAttempts(), key, hash)
+                .query(this::mapJob).optional();
+    }
+
+    Optional<Job> findMatchingSubmission(String key, String hash) {
+        return jdbc.sql("SELECT " + COLUMNS + " FROM jobs WHERE idempotency_key = ? AND request_hash = ?")
+                .params(key, hash).query(this::mapJob).optional();
     }
 
     public Job insertRetry(UUID parentId) {
