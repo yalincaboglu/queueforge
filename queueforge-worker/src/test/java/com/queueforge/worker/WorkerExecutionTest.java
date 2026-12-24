@@ -229,6 +229,26 @@ class WorkerExecutionTest extends WorkerFixture {
                 Integer.class, event.jobId());
     }
 
+    @Test
+    void processesCsvAndRejectsBadStoredDataWithoutRetry() throws Exception {
+        var payload = json.createObjectNode().put("csv", "item,cost\n\"A,B\",0.1\nC,0.2").put("column", "cost");
+        var event = insert("CSV_SUMMARY", json.writeValueAsString(payload));
+        send(event);
+        awaitStatus(event, "SUCCEEDED");
+        assertEquals("2", result(event, "rowCount"));
+        assertEquals("0.3", result(event, "sum"));
+        assertEquals(0, new java.math.BigDecimal("0.15").compareTo(new java.math.BigDecimal(result(event, "average"))));
+
+        payload.put("csv", "cost\nbroken");
+        var invalid = insert("CSV_SUMMARY", json.writeValueAsString(payload));
+        send(invalid);
+        awaitStatus(invalid, "FAILED");
+        assertEquals("INVALID_PAYLOAD", sql.queryForObject("SELECT error_code FROM jobs WHERE id = ?",
+                String.class, invalid.jobId()));
+        assertEquals("FAILED", attemptStatus(invalid));
+        assertEquals(1, terminalEvents(invalid));
+    }
+
     private JobEvent insert(String type, String payload) {
         var event = JobEvent.create(UUID.randomUUID());
         sql.update("INSERT INTO jobs(id, type, payload) VALUES (?, ?, CAST(? AS jsonb))",

@@ -3,7 +3,7 @@
 QueueForge is a local prototype for distributed background processing. The goal is to let
 clients submit slow tasks and check their results without keeping an HTTP request open.
 
-**QF-008** adds idempotent job submission to the worker recovery and retry workflow. The API owns all Flyway migrations.
+**QF-009** adds CSV summaries to the idempotent Jobs API. The API owns all Flyway migrations.
 Keep this demo on localhost.
 
 ## Architecture
@@ -22,7 +22,7 @@ flowchart LR
   end
 ```
 
-The API and worker run independently. The common JAR contains the versioned job event.
+The API and worker run independently. The common JAR contains the versioned job event and CSV input contract.
 Both processes use Spring JDBC. Only the API runs Flyway migrations.
 See [ADR 0001](docs/adr/0001-bootstrap.md) for the Java, Maven and Spring Boot decisions.
 
@@ -111,12 +111,43 @@ Invoke-RestMethod "${jobs}?status=QUEUED&type=TEXT_STATS&page=0&size=20&sort=cre
 
 - TEXT_STATS accepts only a nonblank `text` field of up to 65,536 UTF-8 bytes.
   DEMO_DELAY accepts only integer `seconds` from 0 to 10.
+  CSV_SUMMARY accepts exactly two strings, `csv` and `column` (see below).
 - Optional maxAttempts defaults to 3 and accepts integers from 1 to 10 including the first attempt.
 - List filters are optional. Page numbering starts at 0. Size defaults to 20 and is limited to 100.
   Sort by `createdAt,desc` (default) or `createdAt,asc`. Job ID breaks timestamp ties.
 - Errors use application/problem+json. Invalid requests return 400, missing jobs return 404,
   and request bodies larger than 512 KiB return 413.
 - Authentication and cancellation are not available yet.
+
+## CSV summaries
+
+Submit inline CSV text and the exact, case-sensitive name of a numeric column.
+The API and worker both validate with Apache Commons CSV 1.14.1. Neither reads files
+nor fetches URLs. The API rejects invalid input with HTTP 400 before persisting a job.
+The worker treats invalid stored data as a permanent failure.
+
+- The CSV limit is 256 KiB of decoded UTF-8 text, including any initial BOM.
+  The existing 512 KiB limit also applies to the entire JSON request.
+- Use a comma delimiter, unique nonblank headers and at least one data record.
+  All records must have the same width. Quoted commas, escaped double quotes and
+  embedded newlines are supported. The header does not count toward `rowCount`.
+- Each selected value must be a signed or unsigned decimal with a period as the
+  optional decimal separator. Surrounding whitespace is ignored. The limit is 64
+  characters per number. Blank cells, exponent notation and nonfinite numbers are invalid.
+- The worker uses BigDecimal for exact addition and rounds the average to six
+  decimal places with HALF_UP. JSON numbers may omit trailing zeros.
+
+Run this PowerShell example from the repository root with the API and worker running.
+The [sample request](examples/csv-summary.json) includes a quoted name and a refund.
+
+```powershell
+$jobs = 'http://127.0.0.1:8080/api/v1/jobs'
+$job = Invoke-RestMethod -Uri $jobs -Method Post -ContentType 'application/json' -InFile './examples/csv-summary.json'
+Invoke-RestMethod "$jobs/$($job.id)" | Select-Object status, result
+```
+
+Poll the last command until SUCCEEDED. The expected result is
+`{"rowCount":3,"sum":18.75,"average":6.25}`.
 
 ## Idempotent submission
 
@@ -207,6 +238,7 @@ Duplicate deliveries cannot claim a running or terminal job.
 | --- | --- | --- |
 | TEXT_STATS | {"text":"Hello QueueForge"} | {"length":16,"words":2,"lines":1} |
 | DEMO_DELAY | {"seconds":2} | {"seconds":2} after a two-second wait |
+| CSV_SUMMARY | [Sample](examples/csv-summary.json) | {"rowCount":3,"sum":18.75,"average":6.25} |
 
 Length counts Unicode code points. Words are runs of non-whitespace characters. Lines follow
 Java String.lines() semantics (a trailing line separator does not add an extra empty line).
@@ -314,6 +346,6 @@ Inspect workerId in the attempt histories. Exact load distribution is not guaran
 ## CI and roadmap
 
 GitHub Actions runs the Maven build and checks Compose health on pushes and pull requests.
-The next planned milestone is CSV summary jobs.
+The next planned milestone is authentication and authorization.
 See [PROJECT_SPEC.md](PROJECT_SPEC.md) for the full roadmap. No performance or delivery
 guarantees have been established. A license has not yet been selected.

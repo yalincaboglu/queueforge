@@ -49,6 +49,7 @@ class JobApiErrors {
     ProblemDetail invalidBody() {
         return ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST,
                 "Expected TEXT_STATS with text (1–65536 UTF-8 bytes), DEMO_DELAY with seconds (0–10), "
+                        + "CSV_SUMMARY with csv (up to 256 KiB UTF-8) and a numeric column name, "
                         + "or, in dev/test, DEMO_FAIL with failures (1–10) or permanent=true. "
                         + "maxAttempts must be an integer from 1 to 10.");
     }

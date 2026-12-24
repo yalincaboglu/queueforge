@@ -328,6 +328,46 @@ class JobApiTest {
                 """, Integer.class));
     }
 
+    @Test
+    void csvLimitCountsDecodedUtf8BytesAndRejectsInvalidJobsBeforeStorage() throws Exception {
+        String prefix = "name,value\n";
+        String suffix = ",1";
+        int remaining = 256 * 1024 - prefix.length() - suffix.length();
+        String exact = prefix + "ş".repeat(remaining / 2) + "a".repeat(remaining % 2) + suffix;
+        for (String invalid : new String[]{exact + "0", "value\nNaN", "value\n\"unclosed", "value\n",
+                "name,value\nx", "value,value\n1,2", "https://example.org/data.csv", "C:/data.csv"}) {
+            problem(post(csvRequest(invalid)), 400);
+        }
+        problem(post(csvRequest("value\n1").replace("\"csv\":", "\"url\":")), 400);
+        problem(post(csvRequest("value\n1").replace("\"csv\":", "\"path\":")), 400);
+        assertEmptyStorage();
+        var accepted = body(post(csvRequest(exact)), 202);
+        assertEquals("CSV_SUMMARY", accepted.path("type").asString());
+        assertEquals(1, sql.queryForObject("SELECT count(*) FROM outbox_events", Integer.class));
+    }
+
+    @Test
+    void csvSelectionAffectsIdempotencyAndResultsPreservePrecision() throws Exception {
+        String request = csvRequest("value,other\n123456789012345678.12,9");
+        var accepted = body(send(JOBS, request, "csv-1"), 202);
+        assertEquals(accepted, body(send(JOBS, request, "csv-1"), 202));
+        problem(send(JOBS, request.replace("\"value\"", "\"other\""), "csv-1"), 409);
+        assertSingleSubmission();
+        sql.update("""
+                UPDATE jobs SET status = 'SUCCEEDED', result = '{"sum":123456789012345678.12}'
+                """);
+        var response = send(JOBS + "/" + accepted.path("id").asString(), null);
+        assertEquals(200, response.statusCode());
+        assertTrue(response.body().contains("123456789012345678.12"));
+    }
+
+    private String csvRequest(String csv) {
+        var json = JsonMapper.shared();
+        var request = json.createObjectNode().put("type", "CSV_SUMMARY");
+        request.set("payload", json.createObjectNode().put("csv", csv).put("column", "value"));
+        return json.writeValueAsString(request);
+    }
+
     private void assertEmptyStorage() {
         assertEquals(0, sql.queryForObject("SELECT count(*) FROM jobs", Integer.class));
         assertEquals(0, sql.queryForObject("SELECT count(*) FROM outbox_events", Integer.class));

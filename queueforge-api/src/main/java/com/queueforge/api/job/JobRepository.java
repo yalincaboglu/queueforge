@@ -9,6 +9,7 @@ import java.util.UUID;
 
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
+import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -71,7 +72,8 @@ public class JobRepository {
         String result = row.getString("result");
         return new Job(row.getObject("id", UUID.class), JobType.valueOf(row.getString("type")),
                 JobStatus.valueOf(row.getString("status")), json.readTree(row.getString("payload")),
-                result == null ? null : json.readTree(result), row.getInt("attempt_count"),
+                result == null ? null : json.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+                        .readTree(result), row.getInt("attempt_count"),
                 row.getInt("max_attempts"), instant(row, "next_run_at"), row.getString("error_code"),
                 row.getString("error_message"), instant(row, "created_at"), instant(row, "updated_at"),
                 instant(row, "started_at"), instant(row, "finished_at"), row.getObject("parent_job_id", UUID.class));

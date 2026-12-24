@@ -1,0 +1,7 @@
+{
+  "type": "CSV_SUMMARY",
+  "payload": {
+    "csv": "item,amount\n\"Pencils, blue\",12.50\nPaper,7.25\nRefund,-1.00\n",
+    "column": "amount"
+  }
+}

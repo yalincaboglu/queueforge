@@ -2,6 +2,7 @@ package com.queueforge.api.job;
 
 import java.nio.charset.StandardCharsets;
 
+import com.queueforge.common.CsvColumn;
 import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
@@ -18,12 +19,30 @@ public record CreateJobRequest(@NotNull JobType type, @NotNull JsonNode payload,
 
     @AssertTrue(message = "Invalid payload for this job type")
     public boolean isPayloadValid() {
-        if (type == null || payload == null || !payload.isObject() || payload.size() != 1) {
+        if (type == null || payload == null || !payload.isObject()) {
+            return false;
+        }
+        if (type == JobType.CSV_SUMMARY) {
+            return validCsv(payload);
+        }
+        if (payload.size() != 1) {
             return false;
         }
         return (type == JobType.TEXT_STATS && validText(payload.path("text")))
                 || (type == JobType.DEMO_FAIL && validFailure(payload))
                 || (type == JobType.DEMO_DELAY && validDelay(payload.path("seconds")));
+    }
+
+    private static boolean validCsv(JsonNode payload) {
+        if (payload.size() != 2 || !payload.path("csv").isString() || !payload.path("column").isString()) {
+            return false;
+        }
+        try {
+            CsvColumn.read(payload.get("csv").stringValue(), payload.get("column").stringValue(), value -> {});
+            return true;
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
     }
 
     private static boolean validFailure(JsonNode payload) {
